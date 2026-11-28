@@ -36,6 +36,14 @@ import random
 
 import streamlit as st
 
+import time
+
+from scenarios import generate_scenario
+from constraints import is_valid
+from greedy import greedy_first_fit, greedy_optimize
+from backtracking import backtracking_search
+from mrv_fc import mrv_fc_search
+
 
 # =============================================================================
 # SETTINGS
@@ -60,10 +68,12 @@ SHORT_NAMES = {
 
 STATUS_COLORS = {
     "Solved": "#16A34A",
+    "Solved (limit)": "#16A34A",
     "Failed": "#DC2626",
     "Timeout": "#D97706",
     "No solution": "#6B7280",
 }
+
 STATUS_MESSAGES = {
     "Failed": "failed to find a valid seating arrangement.",
     "Timeout": f"stopped at the {TIME_LIMIT}-second time limit without finding a solution.",
@@ -79,7 +89,7 @@ TABLE_STROKE = "#C7CCF5"
 # EXAMPLE DATA  (for designing the layout only – NOT real algorithm results)
 # =============================================================================
 
-USE_EXAMPLE_DATA = True
+USE_EXAMPLE_DATA = False
 
 
 def example_scenario(num_guests, level, seed):
@@ -144,27 +154,132 @@ def example_result(name, scenario, level, seed):
             "time": time, "assignment": assignment}
 
 
+
 # =============================================================================
 # CONNECTING THE REAL CODE
 # =============================================================================
 
-def run_planner(num_guests, level, seed, algorithm_choice):
-    """Returns (scenario, results). This is the only function that needs to
-    change to connect the real code. Roughly:
 
-        from scenarios import generate_scenario
-        from greedy import ...; from backtracking import ...; from mrv_fc import ...
+def run_planner(num_guests, level, seed, algorithm_choice, search_mode):
 
-        scenario = generate_scenario(num_guests, level, seed)
-        results = [run_one(name, scenario) for name in chosen]
+    # Generate the real scenario
+    scenario = generate_scenario(num_guests, level, seed)
 
-    where run_one() calls the right algorithm and converts its output into
-    the `result` shape described at the top of this file.
-    """
+    # Get the scenario information
+    guests = scenario["guests"]
+    tables = scenario["tables"]
+    capacity = scenario["capacity"]
+    together = scenario["together"]
+    apart = scenario["apart"]
+    fixed = scenario["fixed"]
+    preferences = scenario["preferences"]
+
+    # Run all algorithms or just the selected one
     chosen = ALGORITHMS if algorithm_choice == COMPARE_ALL else [algorithm_choice]
-    scenario = example_scenario(num_guests, level, seed)
-    results = [example_result(name, scenario, level, seed) for name in chosen]
+
+    results = []
+
+    # Run each selected algorithm
+    for name in chosen:
+
+        # Start the timer
+        start = time.perf_counter()
+
+        #######################
+        # GREEDY
+        #######################
+
+        if name == "Greedy First-Fit":
+
+            if search_mode == "first_valid":
+
+                assignment, attempts = greedy_first_fit(
+                    guests, tables, capacity, together, apart, fixed
+                )
+
+                timed_out = False
+
+            else:
+
+                assignment, attempts, restarts, timed_out = greedy_optimize(
+                    guests, tables, capacity, together, apart, fixed,
+                    preferences, time_limit=TIME_LIMIT, seed=seed
+                )
+
+        #######################
+        # BACKTRACKING
+        #######################
+
+        elif name == "Plain Backtracking":
+
+            assignment, attempts, timed_out = backtracking_search(
+                guests, tables, capacity, together, apart, fixed,
+                time_limit=TIME_LIMIT,
+                search_mode=search_mode,
+                preferences=preferences
+            )
+
+        #######################
+        # MRV + FORWARD CHECKING
+        #######################
+
+        else:
+
+            assignment, attempts, timed_out = mrv_fc_search(
+                guests, tables, capacity, together, apart, fixed,
+                time_limit=TIME_LIMIT,
+                search_mode=search_mode,
+                preferences=preferences
+            )
+
+        # Calculate the execution time
+        elapsed = time.perf_counter() - start
+
+        # Check if the seating plan is complete and valid
+        valid = assignment is not None
+
+        if valid:
+            valid = len(assignment) == len(guests) and is_valid(
+                assignment, capacity, together, apart, fixed
+            )
+
+        #######################
+        # RESULT STATUS
+        #######################
+
+        # A valid solution was found
+        if valid:
+
+            if timed_out:
+                status = "Solved (limit)"
+            else:
+                status = "Solved"
+
+        # No solution was found before the time limit
+        elif timed_out:
+            status = "Timeout"
+
+        # Greedy could not complete a seating plan
+        elif name == "Greedy First-Fit":
+            status = "Failed"
+
+        # The search finished without finding a solution
+        else:
+            status = "No solution"
+
+        # Save the result for the interface
+        results.append({
+            "name": name,
+            "status": status,
+            "assignments": attempts,
+            "time": elapsed,
+            "assignment": assignment if valid else None
+        })
+
+    # Return the scenario and the results
     return scenario, results
+
+
 
 
 # =============================================================================
@@ -410,15 +525,39 @@ st.markdown('<div class="app-title">Event Seating Planner</div>'
             unsafe_allow_html=True)
 
 # ---- Scenario selection ------------------------------------------------------
+
+# ---- Scenario selection ------------------------------------------------------
+
 with st.container(border=True):
     c1, c2, c3, c4 = st.columns([3, 2, 3, 1.4])
     size_label = c1.selectbox("Event size", list(EVENT_SIZES))
     level = c2.selectbox("Constraint level", CONSTRAINT_LEVELS)
-    algorithm_choice = c3.selectbox("Algorithm", ALGORITHMS + [COMPARE_ALL], index=3)
-    seed = int(c4.number_input("Random seed", min_value=0, value=42, step=1))
+
+    algorithm_choice = c3.selectbox(
+        "Algorithm", ALGORITHMS + [COMPARE_ALL], index=3
+    )
+
+    seed = int(c4.number_input(
+        "Random seed", min_value=0, value=42, step=1
+    ))
+
+    # Let the user choose how the algorithms search
+    mode_label = st.radio(
+        "Search mode",
+        ["Find First Valid Solution", "Optimize Preferences"],
+        horizontal=True
+    )
+
+    # Convert the selected mode into the value used by our algorithms
+    if mode_label == "Find First Valid Solution":
+        search_mode = "first_valid"
+    else:
+        search_mode = "optimize"
+
     run_clicked = st.button("Run Seating Planner", type="primary")
 
-config = (EVENT_SIZES[size_label], level, seed, algorithm_choice)
+config = (EVENT_SIZES[size_label], level, seed, algorithm_choice, search_mode)
+
 
 if run_clicked:
     with st.spinner("Running the seating planner..."):
@@ -435,7 +574,7 @@ if run["config"] != config:
     st.caption("⚠️ You changed the settings. Click **Run Seating Planner** to update the results below.")
 
 scenario, results = run["scenario"], run["results"]
-_, run_level, _, run_choice = run["config"]
+_, run_level, _, run_choice, run_mode = run["config"]
 
 # ---- Results -----------------------------------------------------------------
 st.markdown('<div class="section-title">Results</div>', unsafe_allow_html=True)
@@ -452,7 +591,8 @@ if run_choice == COMPARE_ALL:
 # ---- Seating arrangement -----------------------------------------------------
 st.markdown('<div class="section-title">Seating Arrangement</div>', unsafe_allow_html=True)
 
-solved = [r for r in results if r["status"] == "Solved" and r["assignment"]]
+# Show every valid solution, even if the time limit was reached
+solved = [r for r in results if r["assignment"] is not None]
 not_solved = [r for r in results if r not in solved]
 
 shown = None
